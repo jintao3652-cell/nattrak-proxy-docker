@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Scheduled, token-protected reverse proxy for the NATTRAK tracks API."""
+"""Hourly cached, token-protected track proxy.
+
+Pacific tracks come from FlyCharts (type=P); Atlantic tracks are parsed from
+the FAA NAT Track NOTAM JSON feed. Both are normalized into one tracks array.
+"""
 
 import json
 import logging
 import os
+import re
 import signal
 import threading
 import time
@@ -12,7 +17,11 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-UPSTREAM_URL = os.getenv("UPSTREAM_URL", "https://api.flycharts.app/track")
+FLYCHARTS_URL = os.getenv(
+    "FLYCHARTS_URL",
+    os.getenv("UPSTREAM_URL", "https://api.flycharts.app/track"),
+)
+FAA_NAT_URL = os.getenv("FAA_NAT_URL", "https://nms.aim.faa.gov/datanat/nat.json")
 ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "admin123456")
 PORT = int(os.getenv("PORT", "1674"))
 FETCH_MINUTE = int(os.getenv("FETCH_MINUTE", "0"))
@@ -28,19 +37,285 @@ log = logging.getLogger("nattrak-proxy")
 
 shutdown = threading.Event()
 
+FLY_HEADERS = {
+    "User-Agent": "nattrak-cache-proxy/1.0",
+    "Accept": "application/json",
+    "Cache-Control": "no-cache",
+}
+# FAA's endpoint returns 403 without a Referer header.
+FAA_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "identity",
+    "Referer": "https://nms.aim.faa.gov/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "Connection": "close",
+}
+FETCH_ATTEMPTS = int(os.getenv("FETCH_ATTEMPTS", "4"))
+FETCH_BACKOFF = float(os.getenv("FETCH_BACKOFF", "2"))
+
+TRACK_LINE = re.compile(r"^([A-Z])\s+(\S.*)$")
+LEVEL_LINE = re.compile(r"^(EAST|WEST)\s+LVLS?\s+(.*)$")
+TMI_RE = re.compile(r"\bTMI\s+(?:IS\s+)?(\d{1,4})\b", re.I)
+
+
+def iso(ts):
+    if not ts:
+        return None
+    return datetime.fromtimestamp(ts, timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def clean_token(token):
+    return token.strip().rstrip("-").strip()
+
+
+def parse_levels(text):
+    return [int(v) for v in re.findall(r"\b\d{2,3}\b", text)]
+
+
+class Source:
+    def __init__(self, name, url, headers, parser):
+        self.name = name
+        self.url = url
+        self.headers = headers
+        self.parser = parser
+        self.lock = threading.Lock()
+        self.fetched_at = None
+        self.error = None
+        self.note = None
+        self.tracks = []
+
+    def fetch(self, url=None, headers=None, parser=None, note=None):
+        url = url or self.url
+        headers = headers or self.headers
+        parser = parser or self.parser
+        last_error = None
+        for attempt in range(1, FETCH_ATTEMPTS + 1):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body = resp.read()
+                break
+            except Exception as exc:
+                last_error = exc
+                log.warning(
+                    "fetch %s attempt %d/%d failed: %s: %s",
+                    self.name, attempt, FETCH_ATTEMPTS, type(exc).__name__, exc,
+                )
+                if attempt < FETCH_ATTEMPTS:
+                    time.sleep(FETCH_BACKOFF)
+        else:
+            raise last_error
+        if not body.strip():
+            raise ValueError("empty response body")
+        data = json.loads(body)
+        if not isinstance(data, list):
+            raise ValueError("expected a JSON array")
+        tracks = parser(data)
+        with self.lock:
+            self.tracks = tracks
+            self.fetched_at = time.time()
+            self.error = None
+            self.note = note
+        return len(tracks)
+
+    def fail(self, error):
+        with self.lock:
+            self.error = str(error)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.tracks), self.fetched_at, self.error, self.note
+
+
+def parse_flycharts_pacific(data):
+    tracks = []
+    for item in data:
+        if item.get("type") != "P":
+            continue
+        bound = str(item.get("bound") or "").upper()
+        direction = bound if bound in ("E", "W") else None
+        altitudes = list(item.get("altitudes") or [])
+        tracks.append(
+            {
+                "region": "PAC",
+                "code": item.get("code"),
+                "name": item.get("name"),
+                "direction": direction,
+                "route": list(item.get("route") or []),
+                "levels": altitudes,
+                "east_levels": altitudes if direction == "E" else [],
+                "west_levels": altitudes if direction == "W" else [],
+                "nar": [],
+                "eur_routes": [],
+                "valid_from": item.get("valid_from"),
+                "valid_to": item.get("valid_to"),
+            }
+        )
+    return tracks
+
+
+def parse_flycharts_nat(data, now=None):
+    """Fallback: FlyCharts type=N records are the same NAT tracks as the FAA feed."""
+    now = now or datetime.now(timezone.utc)
+    tracks = []
+    for item in data:
+        if item.get("type") != "N":
+            continue
+
+        def parse_dt(value):
+            try:
+                return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return None
+
+        start = parse_dt(item.get("valid_from"))
+        end = parse_dt(item.get("valid_to"))
+        if start and end and not (start <= now <= end):
+            continue
+        bound = str(item.get("bound") or "").upper()
+        direction = bound if bound in ("E", "W") else None
+        levels = sorted(
+            int(a) // 100
+            for a in (item.get("altitudes") or [])
+            if isinstance(a, (int, float))
+        )
+        tracks.append(
+            {
+                "region": "NAT",
+                "code": item.get("code"),
+                "name": item.get("name"),
+                "direction": direction,
+                "route": list(item.get("route") or []),
+                "levels": levels,
+                "east_levels": levels if direction == "E" else [],
+                "west_levels": levels if direction == "W" else [],
+                "nar": [],
+                "eur_routes": [],
+                "valid_from": item.get("valid_from"),
+                "valid_to": item.get("valid_to"),
+                "via": "flycharts",
+            }
+        )
+    return tracks
+
+
+def parse_notam_tracks(text):
+    """Extract track blocks from one concatenated NAT Track NOTAM message."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    tracks = []
+    current = None
+    in_remarks = False
+
+    for raw in normalized.split("\n"):
+        line = raw.strip()
+        upper = line.upper()
+        if upper.startswith("PART ") or upper.startswith("END OF PART"):
+            current = None
+            continue
+        if upper.startswith("REMARKS"):
+            in_remarks = True
+            current = None
+            continue
+
+        match = TRACK_LINE.match(upper)
+        if match and not in_remarks:
+            route = [clean_token(t) for t in match.group(2).split()]
+            current = {
+                "code": match.group(1),
+                "route": [t for t in route if t],
+                "east_levels": [],
+                "west_levels": [],
+                "nar": [],
+                "eur_routes": [],
+            }
+            tracks.append(current)
+            continue
+
+        if current is None:
+            continue
+
+        match = LEVEL_LINE.match(upper)
+        if match:
+            levels = parse_levels(match.group(2))
+            if match.group(1) == "EAST":
+                current["east_levels"] = levels
+            else:
+                current["west_levels"] = levels
+            continue
+
+        if upper.startswith("NAR "):
+            current["nar"] = [t for t in (clean_token(v) for v in upper[4:].split()) if t]
+            continue
+
+        if upper.startswith("EUR RTS"):
+            current["eur_routes"] = [
+                t for t in (clean_token(v) for v in upper[7:].split())
+                if t and t not in ("EAST", "WEST", "NIL")
+            ]
+
+    return tracks
+
+
+def parse_faa_nat(data):
+    groups = {}
+    for item in data:
+        key = (
+            item.get("origin_id") or "",
+            item.get("start_datetime") or "",
+            item.get("end_datetime") or "",
+            item.get("notam_number_formatted") or "",
+        )
+        groups.setdefault(key, []).append(item)
+
+    tracks = []
+    for key, parts in groups.items():
+        parts.sort(key=lambda item: int(item.get("part_no") or 0))
+        message = "\n".join(item.get("condition_message") or "" for item in parts)
+        tmi_match = TMI_RE.search(message)
+        tmi = int(tmi_match.group(1)) if tmi_match else None
+        for track in parse_notam_tracks(message):
+            east = track["east_levels"]
+            west = track["west_levels"]
+            track["direction"] = (
+                "E" if east and not west else "W" if west and not east else "B" if east and west else None
+            )
+            track["levels"] = east or west
+            track.update(
+                {
+                    "region": "NAT",
+                    "origin": key[0],
+                    "notam": key[3],
+                    "valid_from": key[1],
+                    "valid_to": key[2],
+                }
+            )
+            if tmi is not None:
+                track["tmi"] = tmi
+            tracks.append(track)
+    return tracks
+
+
+pacific = Source("pacific", FLYCHARTS_URL, FLY_HEADERS, parse_flycharts_pacific)
+atlantic = Source("atlantic", FAA_NAT_URL, FAA_HEADERS, parse_faa_nat)
+
 
 class Cache:
     def __init__(self):
         self.lock = threading.Lock()
         self.body = b""
-        self.content_type = "application/json; charset=utf-8"
         self.fetched_at = None
         self.error = None
 
-    def update(self, body, content_type):
+    def update(self, body):
         with self.lock:
             self.body = body
-            self.content_type = content_type
             self.fetched_at = time.time()
             self.error = None
 
@@ -50,40 +325,82 @@ class Cache:
 
     def snapshot(self):
         with self.lock:
-            return self.body, self.content_type, self.fetched_at, self.error
+            return self.body, self.fetched_at, self.error
 
 
 cache = Cache()
 
 
-def fetch_upstream():
-    req = urllib.request.Request(
-        UPSTREAM_URL,
-        headers={
-            "User-Agent": "nattrak-cache-proxy/1.0",
-            "Accept": "application/json",
-            "Cache-Control": "no-cache",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        body = resp.read()
-        content_type = resp.headers.get("Content-Type", "application/json; charset=utf-8")
-    if not body.strip():
-        raise ValueError("upstream returned an empty body")
-    json.loads(body)  # refuse to cache an HTML error page
-    return body, content_type
+def track_sort_key(track):
+    region_order = 0 if track.get("region") == "NAT" else 1
+    direction_order = {"E": 0, "W": 1, "B": 2}.get(track.get("direction"), 3)
+    return region_order, direction_order, track.get("code") or ""
+
+
+def build_payload():
+    pac_tracks, pac_at, pac_err, pac_note = pacific.snapshot()
+    nat_tracks, nat_at, nat_err, nat_note = atlantic.snapshot()
+    sources = {
+        "pacific": {"url": FLYCHARTS_URL, "fetched_at": iso(pac_at), "count": len(pac_tracks)},
+        "atlantic": {"url": FAA_NAT_URL, "fetched_at": iso(nat_at), "count": len(nat_tracks)},
+    }
+    if pac_err:
+        sources["pacific"]["error"] = pac_err
+    if nat_err:
+        sources["atlantic"]["error"] = nat_err
+    if pac_note:
+        sources["pacific"]["note"] = pac_note
+    if nat_note:
+        sources["atlantic"]["note"] = nat_note
+        sources["atlantic"]["url"] = FLYCHARTS_URL
+        sources["atlantic"]["fallback"] = True
+    return {
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "sources": sources,
+        "tracks": sorted(nat_tracks + pac_tracks, key=track_sort_key),
+    }
 
 
 def refresh(reason):
-    try:
-        body, content_type = fetch_upstream()
-    except Exception as exc:
-        cache.fail(exc)
-        log.warning("fetch failed (%s): %s: %s", reason, type(exc).__name__, exc)
+    errors = []
+    succeeded = 0
+    for source in (pacific, atlantic):
+        try:
+            count = source.fetch()
+        except Exception as exc:
+            log.warning(
+                "fetch %s failed (%s): %s: %s",
+                source.name, reason, type(exc).__name__, exc,
+            )
+            if source is not atlantic:
+                source.fail(exc)
+                errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
+                continue
+            try:
+                count = source.fetch(
+                    url=FLYCHARTS_URL,
+                    headers=FLY_HEADERS,
+                    parser=parse_flycharts_nat,
+                    note="FAA feed unavailable; using flycharts type=N fallback",
+                )
+            except Exception as fallback_exc:
+                source.fail(exc)
+                errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
+                log.warning(
+                    "atlantic fallback failed (%s): %s: %s",
+                    reason, type(fallback_exc).__name__, fallback_exc,
+                )
+                continue
+            log.warning("atlantic using flycharts type=N fallback (%s)", reason)
+        succeeded += 1
+        log.info("fetched %s: %d tracks (%s)", source.name, count, reason)
+    if not succeeded:
+        cache.fail("; ".join(errors))
         return False
-    cache.update(body, content_type)
-    fetched = datetime.fromtimestamp(cache.fetched_at, timezone.utc).astimezone()
-    log.info("fetched %d bytes (%s), cached at %s", len(body), reason, fetched.isoformat())
+    payload = build_payload()
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    cache.update(body)
+    log.info("cached %d bytes, %d tracks (%s)", len(body), len(payload["tracks"]), reason)
     return True
 
 
@@ -105,7 +422,7 @@ def scheduler(initial_hour=None):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "nattrak-cache-proxy/1.0"
+    server_version = "nattrak-track-proxy/2.0"
 
     def token_ok(self):
         query = parse_qs(urlsplit(self.path).query)
@@ -138,20 +455,15 @@ class Handler(BaseHTTPRequestHandler):
                 headers={"WWW-Authenticate": "Bearer"},
             )
             return
-        body, content_type, fetched_at, error = cache.snapshot()
+        body, fetched_at, error = cache.snapshot()
         if not body:
-            self.respond(
-                503,
-                json.dumps({"error": "no cached data", "detail": error}),
-            )
+            self.respond(503, json.dumps({"error": "no cached data", "detail": error}))
             return
-        fetched = datetime.fromtimestamp(fetched_at, timezone.utc).astimezone().isoformat()
         self.respond(
             200,
             body,
-            content_type,
-            {
-                "X-Upstream-Fetched-At": fetched,
+            headers={
+                "X-Upstream-Fetched-At": iso(fetched_at),
                 "X-Cache": "HIT",
                 "Cache-Control": "no-store",
             },
@@ -169,13 +481,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     log.info(
-        "starting: upstream=%s port=%d fetch_minute=%d token configured=%s",
-        UPSTREAM_URL,
+        "starting: pacific=%s atlantic=%s port=%d fetch_minute=%d token configured=%s",
+        FLYCHARTS_URL,
+        FAA_NAT_URL,
         PORT,
         FETCH_MINUTE,
         bool(ACCESS_TOKEN),
     )
-    ok = refresh("startup")  # serve data immediately; scheduler will refresh at :40
+    ok = refresh("startup")
     now = datetime.now()
     initial_hour = (
         (now.year, now.month, now.day, now.hour)
