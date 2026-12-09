@@ -114,7 +114,7 @@ meta = {
             "mode": "rw",
             "rw": True,
             "propagation": "rprivate",
-            "backupPath": "mounts/00_app/data/app.py",
+            "backupPath": "mounts/00_app/data",
             "status": "backed_up",
         }
     ],
