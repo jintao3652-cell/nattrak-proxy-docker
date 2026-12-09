@@ -2,7 +2,7 @@ services:
   nattrak-proxy:
     build: .
     image: nattrak-proxy:latest
-    container_name: nattrak-proxy
+    container_name: nattrak-proxy-docker
     restart: unless-stopped
     ports:
       - "1674:1674"
