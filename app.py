@@ -208,7 +208,7 @@ def parse_flycharts_nat_today(data, now=None):
 
 
 def merge_nat_tracks(primary, extra):
-    """Append tracks from extra that are not already covered by primary."""
+    """FAA entries must come first; other sources only fill gaps, never override FAA."""
     merged = list(primary)
     seen = {(t.get("code"), t.get("direction")) for t in merged}
     for track in extra:

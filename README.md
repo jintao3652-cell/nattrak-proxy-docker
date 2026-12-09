@@ -15,6 +15,8 @@
 
 **NAT 合并**:FAA 只返回当前生效的航路(例如 UTC 12:10 时只有西向 A/B/C,东向 S–Z 的 01:00–08:00Z 窗口已过)。因此 FAA 成功后,还会再取一次 flycharts 中 `valid_from` 属于**当前 UTC 日期**的 `type=N` 记录,按 `(code, direction)` 去重合并——FAA 已有的条目保留其 `origin` / `notam` / `tmi` / `nar` 等字段,缺失的时段由 flycharts 补齐(带 `via: "flycharts"`)。这样每天东西向两套 NAT 都会输出。
 
+**优先级(不可颠倒)**:FAA 主源 > 本地当日缓存 / flycharts 当日补充(仅补 FAA 没有的条目) > flycharts 全量兜底(仅在 FAA 失败、异常或 0 条时启用)。同 `(code, direction)` 的条目一旦 FAA 有数据,一律采用 FAA 的字段,其他源不得覆盖。
+
 **本地当日缓存**:代理会把当日 UTC 的 NAT 航路写入 `NAT_CACHE_FILE`(默认 `/app/data/nat_cache.json`)。之后即使 FAA 已清掉东向、flycharts 也暂时取不到,缓存里的 S–Z 仍会合并进输出;容器重建/重启后从文件恢复。缓存只保留今天和昨天,跨 UTC 日自动淘汰,不会长期堆积历史数据。
 
 **NAT 兜底**:FAA 接口有 WAF,会间歇性返回 403。采集器带浏览器请求头和 4 次重试(间隔 2 秒);只要 FAA 请求失败、数据格式异常或解析出 0 条航路,就**全量改用 flycharts 的 `type=N` 记录**,不做时段过滤,并在 `sources.atlantic` 中标记 `fallback: true` 和 `note`。兜底数据形状与 FAA 一致,但只有兜底路径下会出现 `via: "flycharts"` 字段。
