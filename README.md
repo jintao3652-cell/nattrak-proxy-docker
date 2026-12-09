@@ -1,6 +1,6 @@
 # nattrak-proxy-docker
 
-一个带 **token 鉴权**和**小时级缓存**的航路数据代理。把两个上游数据源归一化成一个 JSON 接口,通过 `1674` 端口对外提供,避免下游频繁请求上游。
+一个带 **token 鉴权**和**小时级缓存**的航路数据代理。把两个上游数据源归一化成一个 JSON 接口,对外域名为 `https://nattrak.cnrpg.top`,避免下游频繁请求上游。容器自身监听 `1674` 端口(HTTP),HTTPS 由前置反向代理终止后转发到该端口。
 
 ---
 
@@ -22,10 +22,11 @@
 ### 请求
 
 ```http
-GET http://<服务器地址>:1674/<任意路径>?token=admin123456
+GET https://nattrak.cnrpg.top/<任意路径>?token=admin123456
 ```
 
 - 路径不限:`/`、`/api/tracks`、`/track` 等都返回同一份缓存
+- 域名已启用 HTTPS;前置反向代理把 443 的请求转发到容器的 `1674` 端口。若直连服务器,可用 `http://<服务器IP>:1674/...`
 - `HEAD` 请求行为与 `GET` 相同,但不返回 body
 - `POST` 返回 `405`
 
@@ -110,7 +111,7 @@ GET http://<服务器地址>:1674/<任意路径>?token=admin123456
 ### 示例
 
 ```bash
-curl 'http://127.0.0.1:1674/api/tracks?token=admin123456'
+curl 'https://nattrak.cnrpg.top/api/tracks?token=admin123456'
 ```
 
 NAT(FAA 路径):
@@ -156,7 +157,7 @@ PAC:
 
 ```bash
 docker compose up -d --build
-curl 'http://127.0.0.1:1674/?token=admin123456'
+curl 'https://nattrak.cnrpg.top/?token=admin123456'
 ```
 
 ### 1Panel 导入容器备份包
