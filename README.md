@@ -15,6 +15,8 @@
 
 **NAT 合并**:FAA 只返回当前生效的航路(例如 UTC 12:10 时只有西向 A/B/C,东向 S–Z 的 01:00–08:00Z 窗口已过)。因此 FAA 成功后,还会再取一次 flycharts 中 `valid_from` 属于**当前 UTC 日期**的 `type=N` 记录,按 `(code, direction)` 去重合并——FAA 已有的条目保留其 `origin` / `notam` / `tmi` / `nar` 等字段,缺失的时段由 flycharts 补齐(带 `via: "flycharts"`)。这样每天东西向两套 NAT 都会输出。
 
+**本地当日缓存**:代理会把当日 UTC 的 NAT 航路写入 `NAT_CACHE_FILE`(默认 `/app/data/nat_cache.json`)。之后即使 FAA 已清掉东向、flycharts 也暂时取不到,缓存里的 S–Z 仍会合并进输出;容器重建/重启后从文件恢复。缓存只保留今天和昨天,跨 UTC 日自动淘汰,不会长期堆积历史数据。
+
 **NAT 兜底**:FAA 接口有 WAF,会间歇性返回 403。采集器带浏览器请求头和 4 次重试(间隔 2 秒);只要 FAA 请求失败、数据格式异常或解析出 0 条航路,就**全量改用 flycharts 的 `type=N` 记录**,不做时段过滤,并在 `sources.atlantic` 中标记 `fallback: true` 和 `note`。兜底数据形状与 FAA 一致,但只有兜底路径下会出现 `via: "flycharts"` 字段。
 
 **注意**:PAC 侧保留上游返回的**全部 `type=P` 记录**,NAT 正常路径保留**当日 UTC 全部 NAT**(东西向两套),NAT 兜底侧保留 flycharts 的**全部 `type=N` 记录**(含历史日期)。下游应按 `valid_from` / `valid_to` 过滤出当前生效的航路。
@@ -300,8 +302,11 @@ nattrak-proxy-docker-20261209/
 ├── inspect.json
 ├── meta.json
 ├── network.json
-└── mounts/00_app/data/app.py
+├── mounts/00_app/data/app.py
+└── mounts/01_data/data/.gitkeep
 ```
+
+`mounts/01_data/data` 映射到容器的 `/app/data`,用于持久化 NAT 当日缓存 `nat_cache.json`;升级时保留这个目录即可留住已发布的东向航路。
 
 - **不要改文件名**:1Panel 依赖顶层目录名与文件名(去掉 `.tar.gz`)一致。
 - 导入前删除上次残留的同名容器 `nattrak-proxy-docker`。
@@ -319,6 +324,7 @@ nattrak-proxy-docker-20261209/
 | `RETRY_INTERVAL` | `60` | 失败重试间隔(秒) |
 | `FETCH_ATTEMPTS` | `4` | 单源最大尝试次数 |
 | `FETCH_BACKOFF` | `2` | 尝试间隔(秒) |
+| `NAT_CACHE_FILE` | `/app/data/nat_cache.json` | NAT 当日缓存文件,需放在可写且持久化的目录 |
 | `TZ` | `Asia/Shanghai` | 时区 |
 
 改了环境变量后,如果用 1Panel 导入包部署,需要同步修改 `make_1panel_backup.py` 里的 `env` 并重新运行该脚本生成备份包。

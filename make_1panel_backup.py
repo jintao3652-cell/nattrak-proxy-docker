@@ -23,6 +23,8 @@ CONTAINER_NAME = "nattrak-proxy-docker"
 IMAGE = "python:3.13-alpine"
 HOST_APP_PATH = "/opt/nattrak-proxy-docker/app.py"  # where 1Panel writes app.py on the target
 CONTAINER_APP_PATH = "/app/app.py"
+HOST_DATA_PATH = "/opt/nattrak-proxy-docker/data"
+CONTAINER_DATA_PATH = "/app/data"
 
 env = [
     "TZ=Asia/Shanghai",
@@ -33,6 +35,7 @@ env = [
     "PORT=1674",
     "FETCH_MINUTE=0",
     "RETRY_INTERVAL=60",
+    "NAT_CACHE_FILE=/app/data/nat_cache.json",
 ]
 
 config = {
@@ -49,7 +52,10 @@ config = {
 }
 
 host_config = {
-    "Binds": [f"{HOST_APP_PATH}:{CONTAINER_APP_PATH}:rw"],
+    "Binds": [
+        f"{HOST_APP_PATH}:{CONTAINER_APP_PATH}:rw",
+        f"{HOST_DATA_PATH}:{CONTAINER_DATA_PATH}:rw",
+    ],
     "PortBindings": {"1674/tcp": [{"HostIp": "0.0.0.0", "HostPort": "1674"}]},
     "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
     "NetworkMode": "bridge",
@@ -63,6 +69,15 @@ mount = {
     "Type": "bind",
     "Source": HOST_APP_PATH,
     "Destination": CONTAINER_APP_PATH,
+    "Mode": "rw",
+    "RW": True,
+    "Propagation": "rprivate",
+}
+
+data_mount = {
+    "Type": "bind",
+    "Source": HOST_DATA_PATH,
+    "Destination": CONTAINER_DATA_PATH,
     "Mode": "rw",
     "RW": True,
     "Propagation": "rprivate",
@@ -96,7 +111,7 @@ inspect = {
         "Networks": {"bridge": {}},
         "Ports": {"1674/tcp": [{"HostIp": "0.0.0.0", "HostPort": "1674"}]},
     },
-    "Mounts": [mount],
+    "Mounts": [mount, data_mount],
 }
 
 meta = {
@@ -116,7 +131,17 @@ meta = {
             "propagation": "rprivate",
             "backupPath": "mounts/00_app/data",
             "status": "backed_up",
-        }
+        },
+        {
+            "type": "bind",
+            "source": HOST_DATA_PATH,
+            "destination": CONTAINER_DATA_PATH,
+            "mode": "rw",
+            "rw": True,
+            "propagation": "rprivate",
+            "backupPath": "mounts/01_data/data",
+            "status": "backed_up",
+        },
     ],
 }
 
@@ -154,6 +179,7 @@ with tarfile.open(OUT, "w:gz", compresslevel=9) as tf:
     add(tf, base + "meta.json", json.dumps(meta, indent=2, ensure_ascii=False))
     add(tf, base + "network.json", json.dumps(network, indent=2, ensure_ascii=False))
     add(tf, base + "mounts/00_app/data/app.py", app_py)
+    add(tf, base + "mounts/01_data/data/.gitkeep", "")
 
 print("created", OUT, os.path.getsize(OUT), "bytes")
 with tarfile.open(OUT, "r:gz") as tf:

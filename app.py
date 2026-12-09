@@ -13,7 +13,7 @@ import signal
 import threading
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -59,6 +59,7 @@ FAA_HEADERS = {
 }
 FETCH_ATTEMPTS = int(os.getenv("FETCH_ATTEMPTS", "4"))
 FETCH_BACKOFF = float(os.getenv("FETCH_BACKOFF", "2"))
+NAT_CACHE_FILE = os.getenv("NAT_CACHE_FILE", "/app/data/nat_cache.json")
 
 TRACK_LINE = re.compile(r"^([A-Z])\s+(\S.*)$")
 LEVEL_LINE = re.compile(r"^(EAST|WEST)\s+LVLS?\s+(.*)$")
@@ -217,6 +218,54 @@ def merge_nat_tracks(primary, extra):
         seen.add(key)
         merged.append(track)
     return merged
+
+
+class NatDayCache:
+    """Keep NAT tracks published on the current UTC day, even after FAA drops them."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.data = {}
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                self.data = obj
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            log.warning("load NAT cache failed: %s: %s", type(exc).__name__, exc)
+
+    def save(self):
+        try:
+            directory = os.path.dirname(self.path) or "."
+            os.makedirs(directory, exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception as exc:
+            log.warning("save NAT cache failed: %s: %s", type(exc).__name__, exc)
+
+    def merge(self, tracks):
+        today = datetime.now(timezone.utc).date()
+        key = today.isoformat()
+        fresh = [t for t in tracks if str(t.get("valid_from") or "").startswith(key)]
+        with self.lock:
+            cached = self.data.get(key, [])
+            merged = merge_nat_tracks(fresh, cached)
+            cutoff = (today - timedelta(days=1)).isoformat()
+            self.data = {k: v for k, v in self.data.items() if k >= cutoff}
+            self.data[key] = merged
+            self.save()
+            return list(merged)
+
+
+nat_cache = NatDayCache(NAT_CACHE_FILE)
 
 
 def parse_notam_tracks(text):
@@ -395,6 +444,10 @@ def refresh(reason):
                         log.info("merged %d flycharts NAT tracks for today", count - before)
                 except Exception as merge_exc:
                     log.warning("merge flycharts NAT failed (%s): %s", reason, merge_exc)
+                merged_all = nat_cache.merge(source.snapshot()[0])
+                with source.lock:
+                    source.tracks = merged_all
+                count = len(merged_all)
         except Exception as exc:
             log.warning(
                 "fetch %s failed (%s): %s: %s",
@@ -422,6 +475,10 @@ def refresh(reason):
                 )
                 continue
             log.warning("atlantic using all flycharts type=N tracks (%s)", reason)
+            merged_all = nat_cache.merge(source.snapshot()[0])
+            with source.lock:
+                source.tracks = merged_all
+            count = len(merged_all)
         succeeded += 1
         log.info("fetched %s: %d tracks (%s)", source.name, count, reason)
     if not succeeded:

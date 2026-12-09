@@ -14,3 +14,6 @@ services:
       PORT: "1674"
       FETCH_MINUTE: "0"
       RETRY_INTERVAL: "60"
+      NAT_CACHE_FILE: /app/data/nat_cache.json
+    volumes:
+      - ./data:/app/data

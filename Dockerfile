@@ -6,7 +6,8 @@ ENV PYTHONUNBUFFERED=1 \
     FAA_NAT_URL=https://nms.aim.faa.gov/datanat/nat.json \
     ACCESS_TOKEN=admin123456 \
     PORT=1674 \
-    FETCH_MINUTE=0
+    FETCH_MINUTE=0 \
+    NAT_CACHE_FILE=/app/data/nat_cache.json
 
 RUN apk add --no-cache tzdata
 
