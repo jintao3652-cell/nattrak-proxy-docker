@@ -162,22 +162,10 @@ def parse_flycharts_pacific(data):
 
 
 def parse_flycharts_nat(data, now=None):
-    """Fallback: FlyCharts type=N records are the same NAT tracks as the FAA feed."""
-    now = now or datetime.now(timezone.utc)
+    """Fallback: output every FlyCharts type=N NAT track without time filtering."""
     tracks = []
     for item in data:
         if item.get("type") != "N":
-            continue
-
-        def parse_dt(value):
-            try:
-                return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            except (TypeError, ValueError):
-                return None
-
-        start = parse_dt(item.get("valid_from"))
-        end = parse_dt(item.get("valid_to"))
-        if start and end and not (start <= now <= end):
             continue
         bound = str(item.get("bound") or "").upper()
         direction = bound if bound in ("E", "W") else None
@@ -367,6 +355,8 @@ def refresh(reason):
     for source in (pacific, atlantic):
         try:
             count = source.fetch()
+            if source is atlantic and count == 0:
+                raise ValueError("FAA feed returned no NAT tracks")
         except Exception as exc:
             log.warning(
                 "fetch %s failed (%s): %s: %s",
@@ -381,8 +371,10 @@ def refresh(reason):
                     url=FLYCHARTS_URL,
                     headers=FLY_HEADERS,
                     parser=parse_flycharts_nat,
-                    note="FAA feed unavailable; using flycharts type=N fallback",
+                    note="FAA feed unavailable; using all flycharts type=N tracks",
                 )
+                if count == 0:
+                    raise ValueError("flycharts fallback returned no NAT tracks")
             except Exception as fallback_exc:
                 source.fail(exc)
                 errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
@@ -391,7 +383,7 @@ def refresh(reason):
                     reason, type(fallback_exc).__name__, fallback_exc,
                 )
                 continue
-            log.warning("atlantic using flycharts type=N fallback (%s)", reason)
+            log.warning("atlantic using all flycharts type=N tracks (%s)", reason)
         succeeded += 1
         log.info("fetched %s: %d tracks (%s)", source.name, count, reason)
     if not succeeded:

@@ -2,6 +2,8 @@
 
 一个带 **token 鉴权**和**小时级缓存**的航路数据代理。把两个上游数据源归一化成一个 JSON 接口,对外域名为 `https://nattrak.cnrpg.top`,避免下游频繁请求上游。容器自身监听 `1674` 端口(HTTP),HTTPS 由前置反向代理终止后转发到该端口。
 
+下游怎么把这些航路画到地图上(航路点解码、180° 日界线拆段、方向与时间状态),见 [§3 跨洋航线显示](#3-跨洋航线显示)。
+
 ---
 
 ## 1. 数据源
@@ -11,9 +13,9 @@
 | 大西洋 NAT | `NAT` | `https://nms.aim.faa.gov/datanat/nat.json` | FAA 官方 NAT Track NOTAM。按 `origin_id + start_datetime + end_datetime + notam_number_formatted` 把同一份消息的 `part_no` 分片合并后解析 |
 | 太平洋 PAC | `PAC` | `https://api.flycharts.app/track` 中 `type=P` 的记录 | 保留上游返回的航路点、时间和高度字段 |
 
-**NAT 兜底**:FAA 接口有 WAF,会间歇性返回 403。采集器带浏览器请求头和 4 次重试(间隔 2 秒);全部失败时自动改用 flycharts 的 `type=N` 记录(只保留当前有效时段的数据),并在 `sources.atlantic` 中标记 `fallback: true` 和 `note`。兜底数据与 FAA 数据形状一致,但只有兜底路径下会出现 `via: "flycharts"` 字段。
+**NAT 兜底**:FAA 接口有 WAF,会间歇性返回 403。采集器带浏览器请求头和 4 次重试(间隔 2 秒);只要 FAA 请求失败、数据格式异常或解析出 0 条航路,就**全量改用 flycharts 的 `type=N` 记录**,不做时段过滤,并在 `sources.atlantic` 中标记 `fallback: true` 和 `note`。兜底数据形状与 FAA 一致,但只有兜底路径下会出现 `via: "flycharts"` 字段。
 
-**注意**:PAC 侧目前**保留上游返回的全部 `type=P` 记录**,包括尚未生效或已过期的;下游应根据 `valid_from` / `valid_to` 自行过滤。NAT 主源(FAA)由上游保证只返回当前生效的航路;NAT 兜底侧仅返回当前时段的记录。
+**注意**:PAC 侧保留上游返回的**全部 `type=P` 记录**,NAT 兜底侧也保留 flycharts 的**全部 `type=N` 记录**(含未生效与已过期);下游应根据 `valid_from` / `valid_to` 自行过滤。只有 NAT 主源(FAA)由上游保证只返回当前生效的航路。
 
 ---
 
@@ -67,7 +69,7 @@ GET https://nattrak.cnrpg.top/<任意路径>?token=admin123456
       "fetched_at": "2026-12-09T13:31:34+08:00",
       "count": 11,
       "fallback": true,
-      "note": "FAA feed unavailable; using flycharts type=N fallback"
+      "note": "FAA feed unavailable; using all flycharts type=N tracks"
     }
   },
   "tracks": [ ... ]
@@ -94,7 +96,7 @@ GET https://nattrak.cnrpg.top/<任意路径>?token=admin123456
 | --- | --- | --- |
 | `region` | string | `NAT` 或 `PAC` |
 | `code` | string | 航路字母/编号,如 `S`、`A`、`1` |
-| `name` | string | 航路名称,如 `NATS`、`TRACK1` |
+| `name` | string / null | 航路名称,如 `TRACK1`;FAA 主源实测为 `null`,显示时用 `NAT ${code}` 兜底 |
 | `direction` | string / null | `E` 东向、`W` 西向、`B` 双向;FAA 中高度互相冲突时为 `null` |
 | `route` | string[] | 航路点序列。五字码(`JOOPY`)或坐标(`49/50` = 49°N 50°W,`4830/50` = 48°30′N 50°W,`52N160W`) |
 | `levels` | number[] | 可用高度,单位为**百英尺**(340 = FL340)。NAT 取 `east_levels` 或 `west_levels` 的非空值;PAC 上游 `altitudes` 当前为空数组 |
@@ -142,16 +144,143 @@ PAC:
 
 ---
 
-## 3. 刷新机制
+## 3. 跨洋航线显示
+
+`route` 是**混合格式的航路点字符串**,不是经纬度,直接交给地图库会画错。正确顺序是:解码每个航路点 → 按 180° 日界线拆段 → 再叠加方向、高度与时间状态。
+
+### 3.1 航路点解码
+
+| 形式 | 实例 | 含义 | 解码为 |
+| --- | --- | --- | --- |
+| 五字码 | `JOOPY`、`DOGAL`、`CURVS` | 命名航路点 | 查航路点库,查不到则断开 |
+| 纬度/经度 | `49/50` | 49°N 50°W | `49, -50` |
+| 度分/经度 | `4830/50`、`6130/40` | 48°30′N 50°W | `48.5, -50` |
+| 显式经纬 | `52N160W`、`35N150E` | 52°N 160°W | `52, -160` |
+| 日界线点 | `29N180E`、`44N180E` | 180° 经线 | `29, 180` |
+
+- `dd/DDD` 与 `ddmm/DDD` 只出现在 NAT,**一律北纬、西经**:`DDD` 是西经度数,4 位时后两位是分(除以 60)。
+- `ddNdddW` / `ddNdddE` 只出现在 PAC,半球由字母决定;`180E` 与 `180W` 都落在同一条经线上,按 `±180` 处理即可。
+- 五字码必须查航路点库(NAT 的 `DOGAL`、`BEXET`,`PAC` 的 `CURVS`、`RIZON` 都是坐标外的命名点)。**查不到时丢弃该点并在处切断折线**,不要跳过它连下一个点,否则会拉出一条横穿大陆的直线。
+
+```js
+// 返回 {lat, lon},五字码且无航路点库时返回 null
+function decodeFix(token, fixes) {
+  const t = token.trim().toUpperCase();
+  if (/^\d{2}(\d{2})?\/\d{2,3}$/.test(t)) {
+    const [latPart, lonPart] = t.split('/');
+    const lat = latPart.length === 4
+      ? Number(latPart.slice(0, 2)) + Number(latPart.slice(2)) / 60
+      : Number(latPart);
+    return { lat, lon: -Number(lonPart) };          // NAT:北纬 + 西经
+  }
+  const m = /^(\d{2})N(\d{1,3})([EW])$/.exec(t);
+  if (m) return { lat: Number(m[1]), lon: Number(m[2]) * (m[3] === 'W' ? -1 : 1) };
+  return fixes[t] || null;
+}
+```
+
+### 3.2 180° 日界线拆段
+
+PAC 航路几乎条条跨日界线,例如 `TRACK2` 的 `49N180E → 49N170W`。若把这两个点原样交给地图库,它会按经度数值连线,从 +180 一路画到 -170 —— 横贯整张图的一条长线,中间是空的(与安卓/iOS 端此前修的航路绕圈问题同源)。
+
+处理方式:相邻两点经度差超过 180° 时视为穿过日界线,在 ±180 处补一个插值点,前一段收在 180、后一段从 -180 起,各画一条线。
+
+```js
+function splitAtAntimeridian(points) {
+  if (points.length < 2) return points.length ? [points] : [];
+  const out = [];
+  let seg = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const a = seg[seg.length - 1], b = points[i];
+    const delta = b.lon - a.lon;
+    if (Math.abs(delta) > 180) {
+      const edge = delta < 0 ? 180 : -180;          // 向东穿 180、向西穿 -180
+      const span = delta < 0 ? delta + 360 : delta - 360;
+      const k = Math.abs(span) < 1e-9 ? 0.5 : (edge - a.lon) / span;
+      const lat = a.lat + (b.lat - a.lat) * Math.min(1, Math.max(0, k));
+      // 端点本身已落在日界线上时不要重复补点
+      out.push(a.lon === edge ? seg : [...seg, { lat, lon: edge }]);
+      seg = b.lon === -edge ? [b] : [{ lat, lon: -edge }, b];
+    } else {
+      seg.push(b);
+    }
+  }
+  if (seg.length >= 2) out.push(seg);
+  return out;
+}
+```
+
+### 3.3 时间状态
+
+| 来源 | `tracks[]` 覆盖范围 |
+| --- | --- |
+| NAT(FAA 主源) | 仅当前生效时段 |
+| NAT(兜底 flycharts) | **全部 `type=N` 记录,含未生效与已过期** |
+| PAC | **全部 `type=P` 记录,含未生效与已过期** |
+
+实测响应里出现过 `valid_from: 2026-11-25` 的过期 `TRACK12`,和 21:00Z 才生效的 `TRACKA`。显示前按 `valid_from <= now <= valid_to` 过滤;若想保留全量做列表,把过期项画成虚线或降到 30% 不透明度,别让它和现行航路同样醒目。
+
+### 3.4 名称与方向
+
+- FAA 主源的 `name` 实测为 `null`(本例 11 条 NAT 全部如此),标牌与列表用 `NAT ${code}` 兜底;PAC 的 `name` 是 `TRACK1` 这类完整名称。
+- `direction` 为 `E` / `W` 时画单向箭头(放在折线中点或末端,沿切线方向);为 `null` 表示 FAA 给出了互相冲突的高度、方向不明,画无箭头线并标 `B`。
+
+### 3.5 高度
+
+`levels` 单位是**百英尺**,`340` 即 `FL340`。按当前方向取 `east_levels` 或 `west_levels` 即可,两者互为另一方向的可用高度。PAC 上游 `altitudes` 目前是空数组,`levels` 也是 `[]`,此时不要渲染高度行,别显示成 `FL0`。
+
+### 3.6 衔接航路
+
+`nar`(北美侧)与 `eur_routes`(欧洲侧)只在 FAA 主源有值,如 `["N371B", "N359C"]`。它们是**另一条航路**,与主航路不共享航路点,应画在航线两端外侧,用虚线 + 小字号标注,不要并入主折线。
+
+### 3.7 建议样式
+
+| 元素 | 建议 |
+| --- | --- |
+| NAT 航路 | 实线,2px,冷色 |
+| PAC 航路 | 实线,2px,暖色,与 NAT 区分 |
+| 过期 / 未生效 | 同色虚线,不透明度 60~70%(别只靠降透明度,见 3.8) |
+| 航路标牌 | `NAT S` / `TRACK1`,置于折线中点,反色描边保证深色底图可读 |
+| 方向 | 箭头沿切线,浮在线上方 6px |
+| 高度 | 仅在选中或悬停时显示 `FL340-390` |
+
+### 3.8 日夜模式
+
+底图在两套配色下亮度差极大(浅色路网底图 / 深色夜间底图 / 卫星影像),同一套颜色在一侧很容易糊掉。四条规则:
+
+**1. 压在固定底色上的元素,不要用随系统主题反色的语义色。**
+典型错误:白色玻璃卡片上的图标用"主文字色",深色模式下它变成近白,压在白色卡片上等于没画。这类元素要固定前景色 —— 白卡深字、深卡浅字,与底图主题解耦。
+
+**2. 航路线准备两套,按底图明暗切换,而不是只调透明度。**
+
+| 元素 | 浅色底图 | 深色底图 |
+| --- | --- | --- |
+| NAT 航路 | `#1D4ED8`(深蓝) | `#8CB4F5`(浅蓝) |
+| PAC 航路 | `#8A5A00`(深琥珀) | `#E0B45C`(浅琥珀) |
+| 过期 / 未生效 | 虚线 `#7B7B84` | 虚线 `#9AA4B2` |
+| 航路文字 | `#17171B` + 白色 halo 1.2 | `#F3F0E9` + 黑色 halo 1.2 |
+| 标牌 | 白玻璃 + 深字 | 深玻璃 + 浅字,另加 1px 30% 白描边 |
+
+上表这组色对各自底色的对比度实测都在 4:1 以上(浅底 6.7 / 5.9 / 4.2,深底 9.1 / 9.9 / 7.6),高于线要素 3:1 的下限。
+
+**3. 不要只靠降低不透明度区分状态。**30% 的线在深色底图上几乎消失;过期航路请用虚线 + 保留 60~70% 不透明度,亮度差异交给虚线表达。
+
+**4. 按"底图该处明暗"切换,不是按系统主题。**卫星影像、以及晨昏线的夜侧,在浅色主题下同样是深色底图。判断依据应是当前底图样式 + 该航路所在区域的底色,而不是 `prefers-color-scheme`。深色底图上的深色卡片如果没有描边,轮廓会完全融进背景 —— 这是实践中最容易漏的一处。
+
+> 航路本身是航路点折线,不必做大圆插值;但若要在球体投影上渲染,拆段后的端点仍落在 ±180,球面接缝处两条线自然衔接。
+
+---
+
+## 4. 刷新机制
 
 - 容器启动时立即采集一次,保证服务起来就有数据。
 - 调度线程每 20 秒检查一次,在 `FETCH_MINUTE`(默认 `0`,即每小时整点)触发刷新;刷新成功后该小时不再重复。
 - 两个数据源独立采集:一个失败不影响另一个;单个源失败时每 `RETRY_INTERVAL`(默认 60 秒)重试,并**保留上一次成功的缓存**。
-- 只有两个源全部失败时才不会更新缓存;`sources.*.error` 会记录失败原因。
+- NAT(FAA)解析出 0 条航路也视为源失败,立即切到 flycharts 全量 NAT;只有两个源都拿不到数据时才不会更新缓存,`sources.*.error` 会记录失败原因。
 
 ---
 
-## 4. 部署
+## 5. 部署
 
 ### Docker Compose
 
@@ -194,7 +323,7 @@ nattrak-proxy-docker-20261209/
 
 ---
 
-## 5. 文件说明
+## 6. 文件说明
 
 | 文件 | 用途 |
 | --- | --- |
