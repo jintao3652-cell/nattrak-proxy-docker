@@ -13,9 +13,11 @@
 | 大西洋 NAT | `NAT` | `https://nms.aim.faa.gov/datanat/nat.json` | FAA 官方 NAT Track NOTAM。按 `origin_id + start_datetime + end_datetime + notam_number_formatted` 把同一份消息的 `part_no` 分片合并后解析 |
 | 太平洋 PAC | `PAC` | `https://api.flycharts.app/track` 中 `type=P` 的记录 | 保留上游返回的航路点、时间和高度字段 |
 
+**NAT 合并**:FAA 只返回当前生效的航路(例如 UTC 12:10 时只有西向 A/B/C,东向 S–Z 的 01:00–08:00Z 窗口已过)。因此 FAA 成功后,还会再取一次 flycharts 中 `valid_from` 属于**当前 UTC 日期**的 `type=N` 记录,按 `(code, direction)` 去重合并——FAA 已有的条目保留其 `origin` / `notam` / `tmi` / `nar` 等字段,缺失的时段由 flycharts 补齐(带 `via: "flycharts"`)。这样每天东西向两套 NAT 都会输出。
+
 **NAT 兜底**:FAA 接口有 WAF,会间歇性返回 403。采集器带浏览器请求头和 4 次重试(间隔 2 秒);只要 FAA 请求失败、数据格式异常或解析出 0 条航路,就**全量改用 flycharts 的 `type=N` 记录**,不做时段过滤,并在 `sources.atlantic` 中标记 `fallback: true` 和 `note`。兜底数据形状与 FAA 一致,但只有兜底路径下会出现 `via: "flycharts"` 字段。
 
-**注意**:PAC 侧保留上游返回的**全部 `type=P` 记录**,NAT 兜底侧也保留 flycharts 的**全部 `type=N` 记录**(含未生效与已过期);下游应根据 `valid_from` / `valid_to` 自行过滤。只有 NAT 主源(FAA)由上游保证只返回当前生效的航路。
+**注意**:PAC 侧保留上游返回的**全部 `type=P` 记录**,NAT 正常路径保留**当日 UTC 全部 NAT**(东西向两套),NAT 兜底侧保留 flycharts 的**全部 `type=N` 记录**(含历史日期)。下游应按 `valid_from` / `valid_to` 过滤出当前生效的航路。
 
 ---
 
@@ -214,11 +216,11 @@ function splitAtAntimeridian(points) {
 
 | 来源 | `tracks[]` 覆盖范围 |
 | --- | --- |
-| NAT(FAA 主源) | 仅当前生效时段 |
+| NAT(FAA 主源 + 当日 flycharts 补充) | **当日 UTC 全部 NAT**(当前有效 + 同日其它时段,如东向 S–Z 与西向 A/B/C) |
 | NAT(兜底 flycharts) | **全部 `type=N` 记录,含未生效与已过期** |
 | PAC | **全部 `type=P` 记录,含未生效与已过期** |
 
-实测响应里出现过 `valid_from: 2026-11-25` 的过期 `TRACK12`,和 21:00Z 才生效的 `TRACKA`。显示前按 `valid_from <= now <= valid_to` 过滤;若想保留全量做列表,把过期项画成虚线或降到 30% 不透明度,别让它和现行航路同样醒目。
+NAT 正常路径会包含同一 UTC 日期的两套航路:例如西向 A/B/C(`11:30–19:00Z`)和东向 S–Z(`01:00–08:00Z`),后者在时间上已过期但仍属当日发布。PAC 响应里还出现过 `valid_from: 2026-11-25` 的过期 `TRACK12`,和 21:00Z 才生效的 `TRACKA`。显示前按 `valid_from <= now <= valid_to` 过滤;若想保留全量做列表,把过期项画成虚线或降到 30% 不透明度,别让它和现行航路同样醒目。
 
 ### 3.4 名称与方向
 
@@ -276,7 +278,7 @@ function splitAtAntimeridian(points) {
 - 容器启动时立即采集一次,保证服务起来就有数据。
 - 调度线程每 20 秒检查一次,在 `FETCH_MINUTE`(默认 `0`,即每小时整点)触发刷新;刷新成功后该小时不再重复。
 - 两个数据源独立采集:一个失败不影响另一个;单个源失败时每 `RETRY_INTERVAL`(默认 60 秒)重试,并**保留上一次成功的缓存**。
-- NAT(FAA)解析出 0 条航路也视为源失败,立即切到 flycharts 全量 NAT;只有两个源都拿不到数据时才不会更新缓存,`sources.*.error` 会记录失败原因。
+- NAT 在 FAA 成功后会额外取一次 flycharts 当日 `type=N` 并合并去重;FAA 解析出 0 条航路视为源失败,立即切到 flycharts 全量 NAT;只有两个源都拿不到数据时才不会更新缓存,`sources.*.error` 会记录失败原因。
 
 ---
 

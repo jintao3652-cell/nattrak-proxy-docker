@@ -194,6 +194,31 @@ def parse_flycharts_nat(data, now=None):
     return tracks
 
 
+def parse_flycharts_nat_today(data, now=None):
+    """NAT tracks from FlyCharts whose valid_from falls on the current UTC date."""
+    now = now or datetime.now(timezone.utc)
+    today = now.date().isoformat()
+    filtered = [
+        item for item in data
+        if item.get("type") == "N"
+        and str(item.get("valid_from") or "").startswith(today)
+    ]
+    return parse_flycharts_nat(filtered)
+
+
+def merge_nat_tracks(primary, extra):
+    """Append tracks from extra that are not already covered by primary."""
+    merged = list(primary)
+    seen = {(t.get("code"), t.get("direction")) for t in merged}
+    for track in extra:
+        key = (track.get("code"), track.get("direction"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(track)
+    return merged
+
+
 def parse_notam_tracks(text):
     """Extract track blocks from one concatenated NAT Track NOTAM message."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -292,6 +317,7 @@ def parse_faa_nat(data):
 
 pacific = Source("pacific", FLYCHARTS_URL, FLY_HEADERS, parse_flycharts_pacific)
 atlantic = Source("atlantic", FAA_NAT_URL, FAA_HEADERS, parse_faa_nat)
+nat_today = Source("nat-today", FLYCHARTS_URL, FLY_HEADERS, parse_flycharts_nat_today)
 
 
 class Cache:
@@ -357,6 +383,18 @@ def refresh(reason):
             count = source.fetch()
             if source is atlantic and count == 0:
                 raise ValueError("FAA feed returned no NAT tracks")
+            if source is atlantic:
+                try:
+                    nat_today.fetch()
+                    before = count
+                    merged = merge_nat_tracks(source.snapshot()[0], nat_today.snapshot()[0])
+                    if len(merged) > before:
+                        with source.lock:
+                            source.tracks = merged
+                        count = len(merged)
+                        log.info("merged %d flycharts NAT tracks for today", count - before)
+                except Exception as merge_exc:
+                    log.warning("merge flycharts NAT failed (%s): %s", reason, merge_exc)
         except Exception as exc:
             log.warning(
                 "fetch %s failed (%s): %s: %s",
