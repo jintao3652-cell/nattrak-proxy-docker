@@ -27,10 +27,10 @@ CONTAINER_APP_PATH = "/app/app.py"
 env = [
     "TZ=Asia/Shanghai",
     "PYTHONUNBUFFERED=1",
-    "UPSTREAM_URL=https://nattrak.vatsim.net/api/tracks",
+    "UPSTREAM_URL=https://api.flycharts.app/track",
     "ACCESS_TOKEN=admin123456",
     "PORT=1674",
-    "FETCH_MINUTE=40",
+    "FETCH_MINUTE=0",
     "RETRY_INTERVAL=60",
 ]
 

@@ -12,10 +12,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-UPSTREAM_URL = os.getenv("UPSTREAM_URL", "https://nattrak.vatsim.net/api/tracks")
+UPSTREAM_URL = os.getenv("UPSTREAM_URL", "https://api.flycharts.app/track")
 ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "admin123456")
 PORT = int(os.getenv("PORT", "1674"))
-FETCH_MINUTE = int(os.getenv("FETCH_MINUTE", "40"))
+FETCH_MINUTE = int(os.getenv("FETCH_MINUTE", "0"))
 RETRY_INTERVAL = int(os.getenv("RETRY_INTERVAL", "60"))
 TICK_SECONDS = 20
 
