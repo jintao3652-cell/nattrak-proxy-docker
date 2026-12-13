@@ -22,6 +22,7 @@ FLYCHARTS_URL = os.getenv(
     os.getenv("UPSTREAM_URL", "https://api.flycharts.app/track"),
 )
 FAA_NAT_URL = os.getenv("FAA_NAT_URL", "https://nms.aim.faa.gov/datanat/nat.json")
+VATSIM_NAT_URL = os.getenv("VATSIM_NAT_URL", "https://nattrak.vatsim.net/api/tracks")
 ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "admin123456")
 PORT = int(os.getenv("PORT", "1674"))
 FETCH_MINUTE = int(os.getenv("FETCH_MINUTE", "0"))
@@ -61,6 +62,12 @@ FETCH_ATTEMPTS = int(os.getenv("FETCH_ATTEMPTS", "4"))
 FETCH_BACKOFF = float(os.getenv("FETCH_BACKOFF", "2"))
 NAT_CACHE_FILE = os.getenv("NAT_CACHE_FILE", "/app/data/nat_cache.json")
 
+VATSIM_HEADERS = {
+    "User-Agent": "nattrak-cache-proxy/1.0",
+    "Accept": "application/json",
+    "Cache-Control": "no-cache",
+}
+
 TRACK_LINE = re.compile(r"^([A-Z])\s+(\S.*)$")
 LEVEL_LINE = re.compile(r"^(EAST|WEST)\s+LVLS?\s+(.*)$")
 TMI_RE = re.compile(r"\bTMI\s+(?:IS\s+)?(\d{1,4})\b", re.I)
@@ -90,6 +97,7 @@ class Source:
         self.fetched_at = None
         self.error = None
         self.note = None
+        self.used_url = url
         self.tracks = []
 
     def fetch(self, url=None, headers=None, parser=None, note=None):
@@ -124,6 +132,7 @@ class Source:
             self.fetched_at = time.time()
             self.error = None
             self.note = note
+            self.used_url = url
         return len(tracks)
 
     def fail(self, error):
@@ -162,8 +171,8 @@ def parse_flycharts_pacific(data):
     return tracks
 
 
-def parse_flycharts_nat(data, now=None):
-    """Fallback: output every FlyCharts type=N NAT track without time filtering."""
+def parse_flycharts_nat(data):
+    """FlyCharts type=N NAT tracks, without time filtering."""
     tracks = []
     for item in data:
         if item.get("type") != "N":
@@ -193,18 +202,6 @@ def parse_flycharts_nat(data, now=None):
             }
         )
     return tracks
-
-
-def parse_flycharts_nat_today(data, now=None):
-    """NAT tracks from FlyCharts whose valid_from falls on the current UTC date."""
-    now = now or datetime.now(timezone.utc)
-    today = now.date().isoformat()
-    filtered = [
-        item for item in data
-        if item.get("type") == "N"
-        and str(item.get("valid_from") or "").startswith(today)
-    ]
-    return parse_flycharts_nat(filtered)
 
 
 def merge_nat_tracks(primary, extra):
@@ -364,9 +361,40 @@ def parse_faa_nat(data):
     return tracks
 
 
+def parse_vatsim_nat(data):
+    tracks = []
+    for item in data:
+        code = str(item.get("identifier") or "").upper()
+        bound = str(item.get("direction") or "").upper()
+        direction = {"WEST": "W", "EAST": "E"}.get(bound)
+        levels = sorted(
+            int(a) // 100
+            for a in (item.get("flight_levels") or [])
+            if isinstance(a, (int, float))
+        )
+        route = [t for t in (clean_token(v) for v in str(item.get("last_routeing") or "").split()) if t]
+        tracks.append(
+            {
+                "region": "NAT",
+                "code": code,
+                "name": None,
+                "direction": direction,
+                "route": route,
+                "levels": levels,
+                "east_levels": levels if direction == "E" else [],
+                "west_levels": levels if direction == "W" else [],
+                "nar": [],
+                "eur_routes": [],
+                "valid_from": item.get("valid_from"),
+                "valid_to": item.get("valid_to"),
+                "via": "vatsim",
+            }
+        )
+    return tracks
+
+
 pacific = Source("pacific", FLYCHARTS_URL, FLY_HEADERS, parse_flycharts_pacific)
 atlantic = Source("atlantic", FAA_NAT_URL, FAA_HEADERS, parse_faa_nat)
-nat_today = Source("nat-today", FLYCHARTS_URL, FLY_HEADERS, parse_flycharts_nat_today)
 
 
 class Cache:
@@ -415,7 +443,7 @@ def build_payload():
         sources["pacific"]["note"] = pac_note
     if nat_note:
         sources["atlantic"]["note"] = nat_note
-        sources["atlantic"]["url"] = FLYCHARTS_URL
+        sources["atlantic"]["url"] = atlantic.used_url
         sources["atlantic"]["fallback"] = True
     return {
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -427,60 +455,58 @@ def build_payload():
 def refresh(reason):
     errors = []
     succeeded = 0
-    for source in (pacific, atlantic):
-        try:
-            count = source.fetch()
-            if source is atlantic and count == 0:
-                raise ValueError("FAA feed returned no NAT tracks")
-            if source is atlantic:
-                try:
-                    nat_today.fetch()
-                    before = count
-                    merged = merge_nat_tracks(source.snapshot()[0], nat_today.snapshot()[0])
-                    if len(merged) > before:
-                        with source.lock:
-                            source.tracks = merged
-                        count = len(merged)
-                        log.info("merged %d flycharts NAT tracks for today", count - before)
-                except Exception as merge_exc:
-                    log.warning("merge flycharts NAT failed (%s): %s", reason, merge_exc)
-                merged_all = nat_cache.merge(source.snapshot()[0])
-                with source.lock:
-                    source.tracks = merged_all
-                count = len(merged_all)
-        except Exception as exc:
-            log.warning(
-                "fetch %s failed (%s): %s: %s",
-                source.name, reason, type(exc).__name__, exc,
-            )
-            if source is not atlantic:
-                source.fail(exc)
-                errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
-                continue
-            try:
-                count = source.fetch(
-                    url=FLYCHARTS_URL,
-                    headers=FLY_HEADERS,
-                    parser=parse_flycharts_nat,
-                    note="FAA feed unavailable; using all flycharts type=N tracks",
-                )
-                if count == 0:
-                    raise ValueError("flycharts fallback returned no NAT tracks")
-            except Exception as fallback_exc:
-                source.fail(exc)
-                errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
-                log.warning(
-                    "atlantic fallback failed (%s): %s: %s",
-                    reason, type(fallback_exc).__name__, fallback_exc,
-                )
-                continue
-            log.warning("atlantic using all flycharts type=N tracks (%s)", reason)
-            merged_all = nat_cache.merge(source.snapshot()[0])
-            with source.lock:
-                source.tracks = merged_all
-            count = len(merged_all)
+
+    try:
+        count = pacific.fetch()
+    except Exception as exc:
+        pacific.fail(exc)
+        errors.append(f"pacific: {type(exc).__name__}: {exc}")
+        log.warning("fetch pacific failed (%s): %s: %s", reason, type(exc).__name__, exc)
+    else:
         succeeded += 1
-        log.info("fetched %s: %d tracks (%s)", source.name, count, reason)
+        log.info("fetched pacific: %d tracks (%s)", count, reason)
+
+    nat_attempts = (
+        (atlantic.url, atlantic.headers, atlantic.parser, None),
+        (
+            FLYCHARTS_URL,
+            FLY_HEADERS,
+            parse_flycharts_nat,
+            "FAA feed unavailable; using all flycharts type=N tracks",
+        ),
+        (
+            VATSIM_NAT_URL,
+            VATSIM_HEADERS,
+            parse_vatsim_nat,
+            "FAA and flycharts unavailable; using VATSIM NAT tracks",
+        ),
+    )
+    nat_error = None
+    for url, headers, parser, note in nat_attempts:
+        try:
+            count = atlantic.fetch(url=url, headers=headers, parser=parser, note=note)
+            if count == 0:
+                raise ValueError("upstream returned no NAT tracks")
+        except Exception as exc:
+            if nat_error is None:
+                nat_error = exc
+            log.warning(
+                "fetch atlantic via %s failed (%s): %s: %s",
+                url, reason, type(exc).__name__, exc,
+            )
+            continue
+        if note:
+            log.warning("atlantic using backup %s (%s)", url, reason)
+        merged_all = nat_cache.merge(atlantic.snapshot()[0])
+        with atlantic.lock:
+            atlantic.tracks = merged_all
+        succeeded += 1
+        log.info("fetched atlantic: %d tracks via %s (%s)", len(merged_all), url, reason)
+        break
+    else:
+        atlantic.fail(nat_error)
+        errors.append(f"atlantic: {type(nat_error).__name__}: {nat_error}")
+
     if not succeeded:
         cache.fail("; ".join(errors))
         return False

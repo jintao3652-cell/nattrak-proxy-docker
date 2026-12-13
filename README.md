@@ -13,15 +13,15 @@
 | 大西洋 NAT | `NAT` | `https://nms.aim.faa.gov/datanat/nat.json` | FAA 官方 NAT Track NOTAM。按 `origin_id + start_datetime + end_datetime + notam_number_formatted` 把同一份消息的 `part_no` 分片合并后解析 |
 | 太平洋 PAC | `PAC` | `https://api.flycharts.app/track` 中 `type=P` 的记录 | 保留上游返回的航路点、时间和高度字段 |
 
-**NAT 合并**:FAA 只返回当前生效的航路(例如 UTC 12:10 时只有西向 A/B/C,东向 S–Z 的 01:00–08:00Z 窗口已过)。因此 FAA 成功后,还会再取一次 flycharts 中 `valid_from` 属于**当前 UTC 日期**的 `type=N` 记录,按 `(code, direction)` 去重合并——FAA 已有的条目保留其 `origin` / `notam` / `tmi` / `nar` 等字段,缺失的时段由 flycharts 补齐(带 `via: "flycharts"`)。这样每天东西向两套 NAT 都会输出。
+**NAT 降级链**:按 **FAA → flycharts → VATSIM** 的顺序依次尝试。FAA 请求失败、数据格式异常或解析出 0 条航路时,先降级到 flycharts 的 `type=N` 全量记录;flycharts 也失败时再降级到 VATSIM `https://nattrak.vatsim.net/api/tracks`。使用备用源时,`sources.atlantic` 会标记 `fallback: true` 和 `note`,并把 `url` 改成实际使用的地址。三个源都失败才视为 NAT 采集失败,保留上一次成功的缓存。降级成功后同样写入当日缓存,同一天内东西向两套航路会逐步累积。
 
-**优先级(不可颠倒)**:FAA 主源 > 本地当日缓存 / flycharts 当日补充(仅补 FAA 没有的条目) > flycharts 全量兜底(仅在 FAA 失败、异常或 0 条时启用)。同 `(code, direction)` 的条目一旦 FAA 有数据,一律采用 FAA 的字段,其他源不得覆盖。
+**优先级(不可颠倒)**:FAA 主源 > flycharts 备用 > VATSIM 备用 > 本地当日缓存。同 `(code, direction)` 的条目一旦 FAA 有数据,一律采用 FAA 的字段,备用源不得覆盖。
 
-**本地当日缓存**:代理会把当日 UTC 的 NAT 航路写入 `NAT_CACHE_FILE`(默认 `/app/data/nat_cache.json`)。之后即使 FAA 已清掉东向、flycharts 也暂时取不到,缓存里的 S–Z 仍会合并进输出;容器重建/重启后从文件恢复。缓存只保留今天和昨天,跨 UTC 日自动淘汰,不会长期堆积历史数据。
+**本地当日缓存**:代理会把当日 UTC 的 NAT 航路写入 `NAT_CACHE_FILE`(默认 `/app/data/nat_cache.json`)。之后即使 FAA 已清掉东向、备用源也暂时取不到,缓存里的 S–Z 仍会合并进输出;容器重建/重启后从文件恢复。缓存只保留今天和昨天,跨 UTC 日自动淘汰,不会长期堆积历史数据。
 
-**NAT 兜底**:FAA 接口有 WAF,会间歇性返回 403。采集器带浏览器请求头和 4 次重试(间隔 2 秒);只要 FAA 请求失败、数据格式异常或解析出 0 条航路,就**全量改用 flycharts 的 `type=N` 记录**,不做时段过滤,并在 `sources.atlantic` 中标记 `fallback: true` 和 `note`。兜底数据形状与 FAA 一致,但只有兜底路径下会出现 `via: "flycharts"` 字段。
+**NAT 备用源**:flycharts 的 `type=N` 记录带 `via: "flycharts"`;VATSIM 的 `identifier` / `direction`(west/east)/ `flight_levels`(英尺)/ `last_routeing` 会归一化成与 FAA 相同的输出形状,并带 `via: "vatsim"`。
 
-**注意**:PAC 侧保留上游返回的**全部 `type=P` 记录**,NAT 正常路径保留**当日 UTC 全部 NAT**(东西向两套),NAT 兜底侧保留 flycharts 的**全部 `type=N` 记录**(含历史日期)。下游应按 `valid_from` / `valid_to` 过滤出当前生效的航路。
+**注意**:PAC 侧保留上游返回的**全部 `type=P` 记录**,NAT 保留**当日 UTC 全部 NAT**(东西向两套)。下游应按 `valid_from` / `valid_to` 过滤出当前生效的航路。
 
 ---
 
@@ -71,11 +71,11 @@ GET https://nattrak.cnrpg.top/<任意路径>?token=admin123456
       "count": 13
     },
     "atlantic": {
-      "url": "https://nms.aim.faa.gov/datanat/nat.json",
+      "url": "https://nattrak.vatsim.net/api/tracks",
       "fetched_at": "2026-12-09T13:31:34+08:00",
       "count": 11,
       "fallback": true,
-      "note": "FAA feed unavailable; using all flycharts type=N tracks"
+      "note": "FAA feed unavailable; using VATSIM NAT tracks"
     }
   },
   "tracks": [ ... ]
@@ -114,7 +114,7 @@ GET https://nattrak.cnrpg.top/<任意路径>?token=admin123456
 | `origin` | string | **仅 FAA 源**:发布单位,如 `CZQXZQZX` |
 | `notam` | string | **仅 FAA 源**:NOTAM 编号,如 `CZQX1209/26` |
 | `tmi` | number | **仅 FAA 源**:Track Message Identifier,如 `343` |
-| `via` | string | **仅 NAT 兜底路径**:恒为 `flycharts` |
+| `via` | string | **仅 NAT 降级路径**:恒为 `vatsim` |
 
 ### 示例
 
@@ -282,7 +282,7 @@ NAT 正常路径会包含同一 UTC 日期的两套航路:例如西向 A/B/C(`11
 - 容器启动时立即采集一次,保证服务起来就有数据。
 - 调度线程每 20 秒检查一次,在 `FETCH_MINUTE`(默认 `0`,即每小时整点)触发刷新;刷新成功后该小时不再重复。
 - 两个数据源独立采集:一个失败不影响另一个;单个源失败时每 `RETRY_INTERVAL`(默认 60 秒)重试,并**保留上一次成功的缓存**。
-- NAT 在 FAA 成功后会额外取一次 flycharts 当日 `type=N` 并合并去重;FAA 解析出 0 条航路视为源失败,立即切到 flycharts 全量 NAT;只有两个源都拿不到数据时才不会更新缓存,`sources.*.error` 会记录失败原因。
+- NAT 按 `FAA → flycharts → VATSIM` 顺序降级;前一个失败、格式异常或解析出 0 条航路时切到下一个;全部失败时才不会更新缓存,`sources.*.error` 会记录失败原因。
 
 ---
 
@@ -319,7 +319,8 @@ nattrak-proxy-docker-20261209/
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `FLYCHARTS_URL` / `UPSTREAM_URL` | `https://api.flycharts.app/track` | flycharts 上游;`UPSTREAM_URL` 为旧名兼容 |
-| `FAA_NAT_URL` | `https://nms.aim.faa.gov/datanat/nat.json` | FAA NAT 上游 |
+| `FAA_NAT_URL` | `https://nms.aim.faa.gov/datanat/nat.json` | FAA NAT 主源 |
+| `VATSIM_NAT_URL` | `https://nattrak.vatsim.net/api/tracks` | NAT 最后一级备用源(FAA、flycharts 都失败时使用) |
 | `ACCESS_TOKEN` | `admin123456` | 访问令牌 |
 | `PORT` | `1674` | 监听端口 |
 | `FETCH_MINUTE` | `0` | 每小时第几分钟刷新 |

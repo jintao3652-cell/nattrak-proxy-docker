@@ -31,6 +31,7 @@ env = [
     "PYTHONUNBUFFERED=1",
     "UPSTREAM_URL=https://api.flycharts.app/track",
     "FAA_NAT_URL=https://nms.aim.faa.gov/datanat/nat.json",
+    "VATSIM_NAT_URL=https://nattrak.vatsim.net/api/tracks",
     "ACCESS_TOKEN=admin123456",
     "PORT=1674",
     "FETCH_MINUTE=0",
